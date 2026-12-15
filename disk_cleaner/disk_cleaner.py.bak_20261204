@@ -1,0 +1,599 @@
+"""
+폴더/파일 용량 뷰어 & 삭제 도구 (Windows, Python 3.8+, 표준 라이브러리만 사용)
+
+- 폴더를 선택하면 하위 전체를 백그라운드로 스캔해 폴더/파일별 크기를 계산
+- 트리에서 크기순 정렬, 부모 대비 비율(%), 파일 수, 수정일 표시
+- 선택 항목을 휴지통으로 이동(기본) 또는 영구 삭제
+- 우클릭 메뉴: 탐색기에서 열기, 경로 복사, 휴지통, 영구 삭제
+
+실행:  python disk_cleaner.py [시작 폴더]
+"""
+
+import ctypes
+import os
+import queue
+import shutil
+import stat
+import struct
+import sys
+import threading
+import time
+import tkinter as tk
+from ctypes import wintypes
+from datetime import datetime
+from tkinter import filedialog, messagebox, ttk
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+# --------------------------------------------------------------------------
+# 데이터 모델
+# --------------------------------------------------------------------------
+class Node:
+    __slots__ = ("name", "path", "is_dir", "size", "files", "mtime",
+                 "parent", "children", "errors")
+
+    def __init__(self, name, path, is_dir, parent=None, size=0, mtime=0.0):
+        self.name = name
+        self.path = path
+        self.is_dir = is_dir
+        self.size = size
+        self.files = 0 if is_dir else 1
+        self.mtime = mtime
+        self.parent = parent
+        self.children = [] if is_dir else None
+        self.errors = 0
+
+
+def format_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
+        n /= 1024
+
+
+def is_reparse_point(entry):
+    """정션/심볼릭 링크는 따라가지 않는다 (무한 루프 및 중복 계산 방지)."""
+    try:
+        st = entry.stat(follow_symlinks=False)
+        return entry.is_symlink() or bool(
+            getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# 스캐너 (백그라운드 스레드)
+# --------------------------------------------------------------------------
+class Scanner(threading.Thread):
+    def __init__(self, root_path, progress_q):
+        super().__init__(daemon=True)
+        self.root_path = root_path
+        self.q = progress_q
+        self.cancelled = threading.Event()
+        self.root = None
+
+    def run(self):
+        start = time.time()
+        name = os.path.basename(self.root_path.rstrip("\\/")) or self.root_path
+        self.root = Node(name, self.root_path, True)
+        count = 0
+        last_report = 0.0
+        # 명시적 스택을 사용한 후위(post-order) 순회: 깊은 트리에서도 재귀 한도 문제 없음
+        stack = [(self.root, False)]
+        while stack:
+            if self.cancelled.is_set():
+                self.q.put(("cancelled", None))
+                return
+            node, visited = stack.pop()
+            if visited:
+                # 자식 크기를 모두 합산
+                for c in node.children:
+                    node.size += c.size
+                    node.files += c.files
+                    node.errors += c.errors
+                continue
+            stack.append((node, True))
+            try:
+                with os.scandir(node.path) as it:
+                    entries = list(it)
+            except OSError:
+                node.errors += 1
+                continue
+            for e in entries:
+                try:
+                    if e.is_dir(follow_symlinks=False) and not is_reparse_point(e):
+                        st = e.stat(follow_symlinks=False)
+                        child = Node(e.name, e.path, True, node, mtime=st.st_mtime)
+                        node.children.append(child)
+                        stack.append((child, False))
+                    else:
+                        st = e.stat(follow_symlinks=False)
+                        node.children.append(
+                            Node(e.name, e.path, False, node, st.st_size, st.st_mtime))
+                except OSError:
+                    node.errors += 1
+                count += 1
+            now = time.time()
+            if now - last_report > 0.2:
+                last_report = now
+                self.q.put(("progress", (count, node.path)))
+        self.q.put(("done", (count, time.time() - start)))
+
+
+# --------------------------------------------------------------------------
+# 삭제 기능
+# --------------------------------------------------------------------------
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    # 32비트 Windows에서는 1바이트 패킹, 64비트는 기본 정렬
+    if struct.calcsize("P") == 4:
+        _pack_ = 1
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", ctypes.c_ushort),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+FO_DELETE = 3
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+
+
+def send_to_recycle_bin(path):
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = os.path.abspath(path) + "\0"  # 이중 NULL 종료 필요
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"휴지통 이동 실패 (코드 0x{rc:X})")
+
+
+def _clear_readonly_and_retry(func, path, _exc):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def delete_permanently(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+        else:
+            shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+    else:
+        try:
+            os.remove(path)
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE)
+            os.remove(path)
+
+
+# --------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------
+class App(tk.Tk):
+    COLUMNS = ("size", "percent", "files", "mtime")
+
+    def __init__(self, start_path=None):
+        super().__init__()
+        self.title("폴더 용량 관리자")
+        self.geometry("1000x650")
+        self.minsize(700, 400)
+
+        self.root_node = None
+        self.scanner = None
+        self.q = queue.Queue()
+        self.item_to_node = {}
+        self.node_to_item = {}
+        self.sort_key = "size"
+        self.sort_reverse = True
+        self.busy = False
+
+        self._build_ui()
+        if start_path:
+            self.path_var.set(start_path)
+            self.after(100, self.start_scan)
+
+    # ---------- 레이아웃 ----------
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="폴더:").pack(side="left")
+        self.path_var = tk.StringVar(value=os.path.expanduser("~"))
+        entry = ttk.Entry(top, textvariable=self.path_var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        entry.bind("<Return>", lambda e: self.start_scan())
+        ttk.Button(top, text="찾아보기…", command=self.browse).pack(side="left")
+        self.scan_btn = ttk.Button(top, text="스캔", command=self.start_scan)
+        self.scan_btn.pack(side="left", padx=(4, 0))
+        self.cancel_btn = ttk.Button(top, text="취소", command=self.cancel_scan,
+                                     state="disabled")
+        self.cancel_btn.pack(side="left", padx=(4, 0))
+
+        actions = ttk.Frame(self, padding=(6, 0, 6, 4))
+        actions.pack(fill="x")
+        self.recycle_btn = ttk.Button(actions, text="🗑 휴지통으로 이동",
+                                      command=lambda: self.delete_selected(False))
+        self.recycle_btn.pack(side="left")
+        self.delete_btn = ttk.Button(actions, text="⚠ 영구 삭제",
+                                     command=lambda: self.delete_selected(True))
+        self.delete_btn.pack(side="left", padx=4)
+        ttk.Button(actions, text="탐색기에서 열기",
+                   command=self.open_in_explorer).pack(side="left")
+        self.sel_label = ttk.Label(actions, text="")
+        self.sel_label.pack(side="right")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=6)
+        self.tree = ttk.Treeview(body, columns=self.COLUMNS, selectmode="extended")
+        headings = {"#0": ("이름", 380, "w"), "size": ("크기", 110, "e"),
+                    "percent": ("비율", 150, "w"), "files": ("파일 수", 90, "e"),
+                    "mtime": ("수정일", 140, "center")}
+        for col, (text, width, anchor) in headings.items():
+            key = "name" if col == "#0" else col
+            self.tree.heading(col, text=text, command=lambda k=key: self.sort_by(k))
+            self.tree.column(col, width=width, anchor=anchor,
+                             stretch=(col == "#0"))
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self.tree.tag_configure("dir", foreground="#1a4f9c")
+        self.tree.tag_configure("big", background="#ffe9e6")
+        self.tree.bind("<<TreeviewOpen>>", self.on_open)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Button-3>", self.on_right_click)
+        self.tree.bind("<Delete>", lambda e: self.delete_selected(False))
+        self.tree.bind("<Shift-Delete>", lambda e: self.delete_selected(True))
+        self.tree.bind("<Double-1>", self.on_double_click)
+
+        self.menu = tk.Menu(self, tearoff=0)
+        self.menu.add_command(label="탐색기에서 열기", command=self.open_in_explorer)
+        self.menu.add_command(label="경로 복사", command=self.copy_path)
+        self.menu.add_separator()
+        self.menu.add_command(label="휴지통으로 이동 (Del)",
+                              command=lambda: self.delete_selected(False))
+        self.menu.add_command(label="영구 삭제 (Shift+Del)",
+                              command=lambda: self.delete_selected(True))
+
+        status = ttk.Frame(self, padding=6)
+        status.pack(fill="x")
+        self.progress = ttk.Progressbar(status, mode="indeterminate", length=150)
+        self.progress.pack(side="right")
+        self.status_var = tk.StringVar(value="폴더를 선택하고 [스캔]을 누르세요.")
+        ttk.Label(status, textvariable=self.status_var, anchor="w").pack(
+            side="left", fill="x", expand=True)
+
+    # ---------- 스캔 ----------
+    def browse(self):
+        d = filedialog.askdirectory(initialdir=self.path_var.get() or None)
+        if d:
+            self.path_var.set(os.path.normpath(d))
+            self.start_scan()
+
+    def start_scan(self):
+        if self.busy:
+            return
+        path = os.path.normpath(self.path_var.get().strip().strip('"'))
+        if not os.path.isdir(path):
+            messagebox.showerror("오류", f"폴더가 존재하지 않습니다:\n{path}")
+            return
+        self.path_var.set(path)
+        self.tree.delete(*self.tree.get_children())
+        self.item_to_node.clear()
+        self.node_to_item.clear()
+        self.root_node = None
+        self.q = queue.Queue()
+        self.scanner = Scanner(path, self.q)
+        self._set_busy(True, scanning=True)
+        self.status_var.set("스캔 중…")
+        self.scanner.start()
+        self.after(100, self._poll_scan)
+
+    def cancel_scan(self):
+        if self.scanner:
+            self.scanner.cancelled.set()
+
+    def _poll_scan(self):
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                if kind == "progress":
+                    count, cur = data
+                    self.status_var.set(f"스캔 중… {count:,}개 항목  |  {cur}")
+                elif kind == "cancelled":
+                    self._set_busy(False)
+                    self.status_var.set("스캔이 취소되었습니다.")
+                    return
+                elif kind == "done":
+                    count, elapsed = data
+                    self._set_busy(False)
+                    self.root_node = self.scanner.root
+                    self._show_root()
+                    r = self.root_node
+                    err = f"  |  접근 불가 {r.errors:,}건" if r.errors else ""
+                    self.status_var.set(
+                        f"완료: {count:,}개 항목, 총 {format_size(r.size)} "
+                        f"({elapsed:.1f}초){err}")
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_scan)
+
+    def _set_busy(self, busy, scanning=False):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for b in (self.scan_btn, self.recycle_btn, self.delete_btn):
+            b.configure(state=state)
+        self.cancel_btn.configure(state="normal" if scanning else "disabled")
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+
+    # ---------- 트리 표시 ----------
+    def _sorted_children(self, node):
+        if self.sort_key == "name":
+            key = lambda n: (not n.is_dir, n.name.lower())
+        elif self.sort_key == "files":
+            key = lambda n: n.files
+        elif self.sort_key == "mtime":
+            key = lambda n: n.mtime
+        else:  # size / percent
+            key = lambda n: n.size
+        return sorted(node.children, key=key, reverse=self.sort_reverse)
+
+    def _values(self, node):
+        parent_size = node.parent.size if node.parent else node.size
+        pct = (node.size / parent_size * 100) if parent_size else 0.0
+        bar = "█" * int(pct / 10 + 0.5)
+        mtime = datetime.fromtimestamp(node.mtime).strftime("%Y-%m-%d %H:%M") \
+            if node.mtime else ""
+        files = f"{node.files:,}" if node.is_dir else ""
+        return (format_size(node.size), f"{pct:5.1f}% {bar}", files, mtime)
+
+    def _tags(self, node):
+        tags = []
+        if node.is_dir:
+            tags.append("dir")
+        if node.parent and node.parent.size and node.size / node.parent.size >= 0.3 \
+                and node.size >= 100 * 1024 * 1024:
+            tags.append("big")
+        return tags
+
+    def _insert(self, parent_item, node):
+        icon = "📁 " if node.is_dir else "📄 "
+        item = self.tree.insert(parent_item, "end", text=icon + node.name,
+                                values=self._values(node), tags=self._tags(node))
+        self.item_to_node[item] = node
+        self.node_to_item[id(node)] = item
+        if node.is_dir and node.children:
+            self.tree.insert(item, "end", text="…")  # 지연 로딩용 더미
+        return item
+
+    def _show_root(self):
+        item = self._insert("", self.root_node)
+        self._populate(item)
+        self.tree.item(item, open=True)
+
+    def _populate(self, item):
+        node = self.item_to_node[item]
+        for child_item in self.tree.get_children(item):
+            self._forget(child_item)
+        self.tree.delete(*self.tree.get_children(item))
+        for child in self._sorted_children(node):
+            self._insert(item, child)
+
+    def _forget(self, item):
+        for c in self.tree.get_children(item):
+            self._forget(c)
+        node = self.item_to_node.pop(item, None)
+        if node is not None:
+            self.node_to_item.pop(id(node), None)
+
+    def on_open(self, _event):
+        item = self.tree.focus()
+        kids = self.tree.get_children(item)
+        if len(kids) == 1 and kids[0] not in self.item_to_node:
+            self._populate(item)
+
+    def sort_by(self, key):
+        if self.sort_key == key:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_key = key
+            self.sort_reverse = key != "name"
+        if not self.root_node:
+            return
+        # 열려 있는 노드만 다시 정렬 (열린 상태 유지)
+        def resort(item):
+            if not self.tree.item(item, "open"):
+                return
+            node = self.item_to_node[item]
+            by_node = {id(self.item_to_node[c]): c
+                       for c in self.tree.get_children(item) if c in self.item_to_node}
+            for idx, child in enumerate(self._sorted_children(node)):
+                c = by_node.get(id(child))
+                if c:
+                    self.tree.move(c, item, idx)
+                    resort(c)
+        for top in self.tree.get_children(""):
+            resort(top)
+
+    # ---------- 선택/메뉴 ----------
+    def selected_nodes(self):
+        return [self.item_to_node[i] for i in self.tree.selection()
+                if i in self.item_to_node]
+
+    def on_select(self, _event=None):
+        nodes = self.selected_nodes()
+        if not nodes:
+            self.sel_label.configure(text="")
+            return
+        total = sum(n.size for n in nodes)
+        self.sel_label.configure(text=f"선택: {len(nodes)}개, {format_size(total)}")
+
+    def on_right_click(self, event):
+        item = self.tree.identify_row(event.y)
+        if item and item in self.item_to_node:
+            if item not in self.tree.selection():
+                self.tree.selection_set(item)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def on_double_click(self, event):
+        item = self.tree.identify_row(event.y)
+        node = self.item_to_node.get(item)
+        if node and not node.is_dir:
+            self.open_in_explorer()
+
+    def open_in_explorer(self):
+        nodes = self.selected_nodes()
+        if not nodes:
+            return
+        path = nodes[0].path
+        if os.path.exists(path):
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", path])
+
+    def copy_path(self):
+        nodes = self.selected_nodes()
+        if nodes:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(n.path for n in nodes))
+
+    # ---------- 삭제 ----------
+    def delete_selected(self, permanent):
+        if self.busy:
+            return
+        nodes = self.selected_nodes()
+        if not nodes:
+            return
+        if any(n is self.root_node for n in nodes):
+            messagebox.showwarning("안내", "스캔 기준(최상위) 폴더는 삭제할 수 없습니다.")
+            return
+        # 선택된 조상 아래에 포함된 하위 항목은 중복 제거
+        selected_ids = {id(n) for n in nodes}
+        def has_selected_ancestor(n):
+            p = n.parent
+            while p is not None:
+                if id(p) in selected_ids:
+                    return True
+                p = p.parent
+            return False
+        nodes = [n for n in nodes if not has_selected_ancestor(n)]
+
+        total = sum(n.size for n in nodes)
+        preview = "\n".join(f"  • {n.path}" for n in nodes[:10])
+        if len(nodes) > 10:
+            preview += f"\n  … 외 {len(nodes) - 10}개"
+        action = "영구 삭제(복구 불가)" if permanent else "휴지통으로 이동"
+        if not messagebox.askyesno(
+                "삭제 확인",
+                f"{len(nodes)}개 항목 ({format_size(total)})을 {action}합니다.\n\n"
+                f"{preview}\n\n계속하시겠습니까?",
+                icon="warning" if permanent else "question"):
+            return
+
+        self._set_busy(True)
+        self.status_var.set(f"{action} 중…")
+        result_q = queue.Queue()
+
+        def worker():
+            results = []
+            for n in nodes:
+                try:
+                    if permanent:
+                        delete_permanently(n.path)
+                    else:
+                        send_to_recycle_bin(n.path)
+                    results.append((n, None))
+                except Exception as ex:  # noqa: BLE001
+                    results.append((n, ex))
+            result_q.put(results)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll():
+            try:
+                results = result_q.get_nowait()
+            except queue.Empty:
+                self.after(100, poll)
+                return
+            self._set_busy(False)
+            self._apply_deletions(results, action)
+
+        self.after(100, poll)
+
+    def _apply_deletions(self, results, action):
+        ok, failed, freed = 0, [], 0
+        touched_parents = set()
+        for node, err in results:
+            # 일부만 삭제된 폴더(권한 문제 등)는 실제 존재 여부로 판단
+            if err is not None and os.path.exists(node.path):
+                failed.append(f"{node.path}\n    → {err}")
+                continue
+            ok += 1
+            freed += node.size
+            parent = node.parent
+            parent.children.remove(node)
+            p = parent
+            while p is not None:
+                p.size -= node.size
+                p.files -= node.files
+                p = p.parent
+            item = self.node_to_item.get(id(node))
+            if item:
+                self._forget(item)
+                self.tree.delete(item)
+            touched_parents.add(id(parent))
+            # 조상 행 갱신
+            p = parent
+            while p is not None:
+                self._refresh_row(p)
+                p = p.parent
+        # 형제 행의 비율 갱신
+        for item, node in list(self.item_to_node.items()):
+            if node.parent is not None and id(node.parent) in touched_parents:
+                self._refresh_row(node)
+
+        self.on_select()
+        r = self.root_node
+        self.status_var.set(
+            f"{action}: {ok}개 완료, {format_size(freed)} 확보  |  "
+            f"현재 총 {format_size(r.size)}")
+        if failed:
+            messagebox.showerror("일부 실패",
+                                 "다음 항목을 삭제하지 못했습니다:\n\n" +
+                                 "\n".join(failed[:15]))
+
+    def _refresh_row(self, node):
+        item = self.node_to_item.get(id(node))
+        if item:
+            self.tree.item(item, values=self._values(node), tags=self._tags(node))
+            if node.is_dir and not node.children:
+                kids = self.tree.get_children(item)
+                if kids and all(k not in self.item_to_node for k in kids):
+                    self.tree.delete(*kids)
+
+
+def main():
+    # 고해상도 모니터에서 글자 흐림 방지
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:  # noqa: BLE001
+        pass
+    start = sys.argv[1] if len(sys.argv) > 1 else None
+    App(start).mainloop()
+
+
+if __name__ == "__main__":
+    main()
